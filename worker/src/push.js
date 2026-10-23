@@ -1,4 +1,5 @@
 import {all, digest, first, json, now, run, sameSecret, stmt} from './common.js';
+import {monitoringOn} from './monitoring.js';
 
 const SOAP='http://schemas.xmlsoap.org/soap/envelope/';
 const M='http://schemas.microsoft.com/exchange/services/2006/messages';
@@ -65,7 +66,7 @@ export async function pushWindow(env, date=new Date()) {
   return minute>=570 && minute<=1080;
 }
 export async function dispatchPush(env) {
-  if(!env.GITHUB_DISPATCH_TOKEN || !await pushWindow(env)) return false;
+  if(!env.GITHUB_DISPATCH_TOKEN || !await monitoringOn(env) || !await pushWindow(env)) return false;
   const pending=await first(env,`SELECT p.key_id FROM push_subscriptions p JOIN credentials c ON c.key_id=p.key_id AND c.revision=p.revision
     JOIN access_keys k ON k.id=p.key_id WHERE p.event_seq>p.done_seq AND p.state='active' AND c.paused=0 AND k.active=1
     AND EXISTS(SELECT 1 FROM members m WHERE m.key_id=p.key_id AND m.active=1 AND m.blocked=0) LIMIT 1`);

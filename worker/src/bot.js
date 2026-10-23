@@ -1,9 +1,10 @@
 import {all, canEdit, digest, first, isHost, member, now, randomCode, rate, run, seal, stmt, unseal, sameSecret} from './common.js';
 import {queueInitial} from './initial.js';
-import {callbackCommands, menuCommands, membersWithNotificationCounts, showHelp, showLastChecks, showMailbox, showMenu, withMenus} from './ui.js';
+import {callbackCommands, menuCommands, membersWithNotificationCounts, showHelp, showLastChecks, showMailbox, showMenu, showMonitoring, withMenus} from './ui.js';
+import {startMonitoring, stopMonitoring} from './monitoring.js';
 
 const help = '/status — last check and delivery backlog\n/email — connect or change mailbox\n/password — change password\n/pause — pause your notifications\n/resume_notifications — resume your notifications\n/stop — leave the bot after confirmation\n/cancel — cancel entry';
-const adminHelp = '\n/new Person or organisation — create a named code\n/keys — manage people and organisations\n/members KEY_ID — accounts\n/remove TELEGRAM_ID — remove code access\n/allow TELEGRAM_ID — restore code access\n/blocked — manage the blacklist\n/blacklist TELEGRAM_ID — block every code\n/unblacklist TELEGRAM_ID — remove global block\n/revoke KEY_ID — revoke code and erase mailbox data\n/owner KEY_ID TELEGRAM_ID — change mailbox manager\n/resume KEY_ID — retry a paused mailbox\n/health — all mailbox status';
+const adminHelp = '\n/monitoring — global status\n/stop_monitoring — stop monitoring for everyone\n/start_monitoring — start and check all connected mailboxes\n/new Person or organisation — create a named code\n/keys — manage people and organisations\n/members KEY_ID — accounts\n/remove TELEGRAM_ID — remove code access\n/allow TELEGRAM_ID — restore code access\n/blocked — manage the blacklist\n/blacklist TELEGRAM_ID — block every code\n/unblacklist TELEGRAM_ID — remove global block\n/revoke KEY_ID — revoke code and erase mailbox data\n/owner KEY_ID TELEGRAM_ID — change mailbox manager\n/resume KEY_ID — retry a paused mailbox\n/health — all mailbox status';
 
 async function state(env, user, stage, draft = null) {
   return run(env, `INSERT INTO states VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
@@ -194,6 +195,24 @@ async function hostButtons(env, query, tg) {
 }
 
 async function admin(env, user, command, argument, tg, updateId) {
+  if(['/monitoring','/start_monitoring','/stop_monitoring'].includes(command)) {
+    if(!isHost(env,user) || (await member(env,user))?.key_id!=='host') return false;
+    await run(env,'DELETE FROM states WHERE user_id=?',user);
+    if(command==='/stop_monitoring') {
+      const result=await stopMonitoring(env);
+      await tg.send(user,'Monitoring stopped for everyone. Checks and queued email notifications are held. Accounts and saved logins are kept. A request or notification already in flight may still finish.'+
+        (result.workflows_disabled?'':' Mailbox access is blocked even though GitHub workflow disabling could not be confirmed.'));
+    }
+    if(command==='/start_monitoring') {
+      const result=await startMonitoring(env);
+      await tg.send(user,result.accepted?'Monitoring started. A check of all connected mailboxes has been requested now. Earlier access-failed mailboxes get one recovery attempt. Personal notification pauses stay in place. Use Last checks for results.':
+        result.already?'Monitoring is already on. The startup check was already requested.':
+        result.busy?'A monitoring change is in progress. Open Monitoring again shortly.':
+        result.stopped?'Monitoring remains stopped.':
+        'The startup request failed. Open Monitoring and tap Start or Retry startup check. No successful check is being claimed.');
+    }
+    return showMonitoring(env,user,tg);
+  }
   if (command === '/new') {
     if(!argument) {await state(env,user,'new_key');return tg.send(user,'Enter the name of the person or organisation for this code (1–64 characters).');}
     if(argument.length>64 || /[\u0000-\u001f\u007f]/.test(argument)) return tg.send(user,'Use /new Person or organisation name (1–64 characters).');
@@ -318,7 +337,7 @@ export async function handleUpdate(env, update, tg) {
   }
   if(command==='/menu') {await run(env,'DELETE FROM states WHERE user_id=?',user);return showMenu(env,user,tg);}
   if(command==='/help') return showHelp(env,user,tg);
-  if(menuCommand && pending && !['/cancel','/menu','/help','/pause','/resume_notifications','/stop','/leave_confirm'].includes(command)) return tg.send(user,'Finish the current step, or tap Cancel before choosing another action.');
+  if(menuCommand && pending && !['/cancel','/menu','/help','/pause','/resume_notifications','/stop','/leave_confirm','/stop_monitoring'].includes(command)) return tg.send(user,'Finish the current step, or tap Cancel before choosing another action.');
   if (command === '/start' || command === '/host') {
     await run(env, 'DELETE FROM states WHERE user_id=?', user);
     if(await first(env,'SELECT user_id FROM blacklist WHERE user_id=?',user)) return showHelp(env,user,tg);

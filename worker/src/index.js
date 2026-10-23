@@ -67,12 +67,15 @@ export async function handle(request, env, tg = new Telegram(env)) {
       await tg.call('setMyCommands',{commands});
       await tg.call('setMyCommands',{scope:{type:'chat',chat_id:Number(env.HOST_TELEGRAM_ID)},commands:[...commands,
         {command:'new',description:'Create a named access code'},{command:'keys',description:'Manage people and access codes'},
-        {command:'blocked',description:'Manage blacklisted accounts'}]});
+        {command:'blocked',description:'Manage blacklisted accounts'},
+        {command:'monitoring',description:'View global monitoring controls'},
+        {command:'stop_monitoring',description:'Stop monitoring for everyone'},
+        {command:'start_monitoring',description:'Start monitoring and check all mailboxes'}]});
       const publicCommands=await tg.call('getMyCommands',{});
       const hostCommands=await tg.call('getMyCommands',{scope:{type:'chat',chat_id:Number(env.HOST_TELEGRAM_ID)}});
       if(!Array.isArray(publicCommands) || !Array.isArray(hostCommands) ||
         !commands.every(c=>publicCommands.some(x=>x.command===c.command)) ||
-        ![...commands.map(c=>c.command),'new','keys','blocked'].every(c=>hostCommands.some(x=>x.command===c))) throw new Error('Menu verification failed');
+        ![...commands.map(c=>c.command),'new','keys','blocked','monitoring','stop_monitoring','start_monitoring'].every(c=>hostCommands.some(x=>x.command===c))) throw new Error('Menu verification failed');
       // Backfill accounts connected before the first-check feature was deployed.
       // Completed checks are never re-enqueued by this idempotent setup operation.
       setupStage = 'initial-check';

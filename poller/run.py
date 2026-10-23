@@ -105,6 +105,7 @@ def main():
     parser.add_argument('--force', action='store_true', help='Explicit manual run outside scheduled hours')
     parser.add_argument('--initial', action='store_true', help='Check only queued newly connected Telegram accounts')
     parser.add_argument('--events', action='store_true', help='Check only mailboxes with durable new-mail events')
+    parser.add_argument('--monitoring-generation', type=int, help='Host restart request generation; stale requests do no work')
     parser.add_argument('--probe', action='store_true', help='Read-only local EWS login test; no Telegram transmission')
     args = parser.parse_args()
     if args.probe:
@@ -124,9 +125,10 @@ def main():
     failures, found = 0, 0
     try:
         api = Backend()
-        batch = api.post('jobs', {'force': args.force, 'initial': args.initial, 'events': args.events})
+        batch = api.post('jobs', {'force': args.force, 'initial': args.initial, 'events': args.events,
+                                 'monitoring_generation': args.monitoring_generation})
         if not batch['slot']:
-            print('Outside the scheduled work window; no mail checks or sends performed.')
+            print('Monitoring stopped, request stale, or outside scheduled hours; no mail checks or sends performed.')
             return 0
         jobs = batch['jobs']
         sent, failed_keys = 0, set()

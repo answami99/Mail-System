@@ -1,6 +1,7 @@
 import {all, first, formatEmail, json, now, run, seal, stmt, unseal} from './common.js';
 
 import {pushControl, pushWindow, dispatchPush} from './push.js';
+import {monitoringOn, monitoringState} from './monitoring.js';
 
 export function slotAt(date = new Date(), always = false) {
   const local = new Date(date.getTime() + 330 * 60000);
@@ -13,7 +14,8 @@ export function slotAt(date = new Date(), always = false) {
 export async function validLease(env, body) {
   return first(env, `SELECT c.*,i.user_id AS initial_user,i.id AS initial_request FROM credentials c JOIN access_keys k ON k.id=c.key_id
     LEFT JOIN initial_checks i ON i.lease=c.lease AND i.key_id=c.key_id AND i.revision=c.revision AND i.state='pending'
-    WHERE c.key_id=? AND c.revision=? AND c.lease=? AND c.lease_until>? AND c.paused=0 AND k.active=1`,
+    WHERE c.key_id=? AND c.revision=? AND c.lease=? AND c.lease_until>? AND c.paused=0 AND k.active=1
+    AND EXISTS(SELECT 1 FROM monitoring_control mc WHERE mc.id=1 AND mc.enabled=1 AND mc.generation=c.monitoring_generation)`,
     body.key_id, body.revision, body.lease, now());
 }
 async function mailId(key, revision, source) {
@@ -22,8 +24,19 @@ async function mailId(key, revision, source) {
 }
 
 export async function jobs(env, route, body, tg) {
+  const monitoring=await monitoringState(env);
+  if(!monitoring.enabled) {
+    if(route==='/internal/jobs') return json({slot:null,jobs:[],paused:true});
+    if(route==='/internal/pending') return json({ids:[]});
+    if(route==='/internal/deliver') return json({ok:true,skipped:true});
+    return json({error:'Monitoring stopped'},409);
+  }
+  const withGeneration=rows=>rows.map(row=>({...row,monitoring_generation:monitoring.generation}));
   if (route.startsWith('/internal/push/')) return pushControl(env,route,body,await validLease(env,body));
   if (route === '/internal/jobs') {
+    const restart=body.monitoring_generation;
+    if(restart!=null && (!Number.isSafeInteger(restart) || restart!==monitoring.generation || body.force!==true))
+      return json({slot:null,jobs:[]});
     await env.DB.batch([
       stmt(env, 'DELETE FROM states WHERE expires<?', now()),
       stmt(env, 'DELETE FROM limits WHERE expires<?', now()),
@@ -37,9 +50,9 @@ export async function jobs(env, route, body, tg) {
       const rows=await all(env,`SELECT c.key_id,c.revision FROM push_subscriptions p JOIN credentials c ON c.key_id=p.key_id AND c.revision=p.revision
         JOIN access_keys k ON k.id=c.key_id WHERE p.state='active' AND p.event_seq>p.done_seq AND c.paused=0 AND c.lease_until<? AND k.active=1
         AND EXISTS(SELECT 1 FROM members m WHERE m.key_id=c.key_id AND m.active=1 AND m.blocked=0)`,now());
-      return json({slot:`event:${crypto.randomUUID()}`,jobs:rows});
+      return json({slot:`event:${crypto.randomUUID()}`,jobs:withGeneration(rows)});
     }
-    const slot = body.initial === true ? `initial:${crypto.randomUUID()}` : body.force === true ? `manual:${crypto.randomUUID()}` : slotAt(new Date(),(await first(env,"SELECT value FROM settings WHERE id='realtime_hours'"))?.value==='always');
+    const slot = restart!=null ? `restart:${restart}` : body.initial === true ? `initial:${crypto.randomUUID()}` : body.force === true ? `manual:${crypto.randomUUID()}` : slotAt(new Date(),(await first(env,"SELECT value FROM settings WHERE id='realtime_hours'"))?.value==='always');
     if (!slot) return json({slot: null, jobs: []});
     if (body.initial === true) {
       const rows = await all(env, `SELECT c.key_id,c.revision,i.id AS initial_request FROM initial_checks i
@@ -47,12 +60,12 @@ export async function jobs(env, route, body, tg) {
         JOIN access_keys k ON k.id=c.key_id JOIN members m ON m.key_id=i.key_id AND m.user_id=i.user_id
         WHERE i.state='pending' AND k.active=1 AND c.paused=0 AND c.lease_until<? AND m.active=1 AND m.blocked=0
         ORDER BY i.created_at,i.id LIMIT 100`, now());
-      return json({slot,jobs:rows});
+      return json({slot,jobs:withGeneration(rows)});
     }
     const rows = await all(env, `SELECT c.key_id,c.revision FROM credentials c JOIN access_keys k ON k.id=c.key_id
       WHERE k.active=1 AND c.paused=0 AND c.lease_until<? AND (c.last_slot IS NULL OR c.last_slot<>?)
       AND EXISTS(SELECT 1 FROM members m WHERE m.key_id=c.key_id AND m.active=1 AND m.blocked=0)`, now(), slot);
-    return json({slot, jobs: rows});
+    return json({slot, jobs: withGeneration(rows)});
   }
   if (route === '/internal/claim') {
     if (typeof body.slot !== 'string' || body.slot.length > 80) return json({error:'Invalid slot'}, 400);
@@ -64,13 +77,14 @@ export async function jobs(env, route, body, tg) {
       if (!initial || !body.slot.startsWith('initial:')) return json({error:'Unavailable'},409);
     } else if (body.slot.startsWith('initial:')) return json({error:'Initial request required'},400);
     const lease = crypto.randomUUID();
-    const c = await first(env, `UPDATE credentials SET lease=?,lease_until=?,last_attempt=?,last_finished=NULL,last_result='running',
+    const c = await first(env, `UPDATE credentials SET lease=?,lease_until=?,last_attempt=?,last_finished=NULL,last_result='running',monitoring_generation=?,
       push_generation=(SELECT generation FROM push_subscriptions WHERE key_id=credentials.key_id AND revision=credentials.revision),
       push_seq=(SELECT event_seq FROM push_subscriptions WHERE key_id=credentials.key_id AND revision=credentials.revision)
       WHERE key_id=? AND revision=?
       AND lease_until<? AND paused=0 AND (last_slot IS NULL OR last_slot<>?)
-      AND EXISTS(SELECT 1 FROM access_keys WHERE id=key_id AND active=1) RETURNING *`,
-      lease, now() + 900, now(), body.key_id, body.revision, now(), body.slot);
+      AND EXISTS(SELECT 1 FROM access_keys WHERE id=key_id AND active=1)
+      AND EXISTS(SELECT 1 FROM monitoring_control mc WHERE mc.id=1 AND mc.enabled=1 AND mc.generation=?) RETURNING *`,
+      lease, now() + 900, now(),body.monitoring_generation??0, body.key_id, body.revision, now(), body.slot,body.monitoring_generation??0);
     if (!c) return json({error:'Unavailable'}, 409);
     if (initial) await run(env, 'UPDATE initial_checks SET lease=? WHERE id=?',lease,initial.id);
     return json({key_id: c.key_id, revision:c.revision, lease,
@@ -148,7 +162,8 @@ export async function jobs(env, route, body, tg) {
   }
   if (route === '/internal/deliver') {
     const d = await first(env, `UPDATE deliveries SET state='sending',lease_until=? WHERE id=? AND state<>'sent'
-      AND lease_until<? AND retry_at<=? AND EXISTS(SELECT 1 FROM members m JOIN messages msg ON msg.key_id=m.key_id
+      AND lease_until<? AND retry_at<=? AND EXISTS(SELECT 1 FROM monitoring_control WHERE id=1 AND enabled=1)
+      AND EXISTS(SELECT 1 FROM members m JOIN messages msg ON msg.key_id=m.key_id
         WHERE msg.id=deliveries.message_id AND m.user_id=deliveries.user_id AND m.active=1 AND m.blocked=0 AND m.notifications_paused=0)
       RETURNING *`, now() + 120, body.id, now(), now());
     if (!d) return json({ok:true, skipped:true});
@@ -164,7 +179,9 @@ export async function jobs(env, route, body, tg) {
       return json({ok:true,skipped:true});
     }
     try {
-      const result = await tg.email(d.user_id, await unseal(env, `message:${msg.id}`, msg.payload));
+      const payload=await unseal(env, `message:${msg.id}`, msg.payload);
+      if(!await monitoringOn(env)) return json({ok:true,skipped:true});
+      const result = await tg.email(d.user_id, payload);
       await env.DB.batch([
         stmt(env, 'UPDATE deliveries SET state=\'sent\',telegram_id=?,lease_until=0 WHERE id=?', result.message_id, d.id),
         stmt(env, `UPDATE messages SET payload=NULL WHERE id=? AND NOT EXISTS(SELECT 1 FROM deliveries WHERE message_id=? AND state<>'sent')`, msg.id, msg.id)

@@ -1,4 +1,5 @@
 import {first, now, run} from './common.js';
+import {monitoringOn} from './monitoring.js';
 
 export async function queueInitial(env, key, user, revision) {
   let request = await first(env, `SELECT id,requested_at FROM initial_checks
@@ -8,7 +9,7 @@ export async function queueInitial(env, key, user, revision) {
     await run(env, 'INSERT INTO initial_checks(id,key_id,revision,user_id,created_at) VALUES(?,?,?,?,?)',
       request.id, key, revision, user, now());
   }
-  if (!env.GITHUB_DISPATCH_TOKEN) return false;
+  if (!env.GITHUB_DISPATCH_TOKEN || !await monitoringOn(env)) return false;
   if (request.requested_at > now() - 300) return true;
   try {
     // No account identifiers or credentials are sent to the workflow dispatch endpoint.

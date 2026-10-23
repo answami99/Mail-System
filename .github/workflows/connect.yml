@@ -1,6 +1,11 @@
 name: Connect Telegram bot
 on:
   workflow_dispatch:
+    inputs:
+      probe_exchange:
+        description: 'Also test the public mail-server endpoint (not needed to update Telegram menus)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -21,4 +26,5 @@ jobs:
           BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
         run: python scripts/connect_backend.py
       - name: Check Exchange endpoint reachability without login
+        if: ${{ inputs.probe_exchange }}
         run: python scripts/check_exchange_endpoint.py

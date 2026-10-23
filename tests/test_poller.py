@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from poller.mail import unread, message_key, PartialScan, classify, transport_event
 from poller.run import scan, APIError, NoRedirect, error_kinds
+from poller.run import main
 
 
 class Query:
@@ -30,6 +31,19 @@ def item(id='one', subject='Test'):
 
 
 class Tests(unittest.TestCase):
+    def test_host_restart_generation_is_forwarded_and_all_returned_mailboxes_are_scanned(self):
+        calls=[]
+        class API:
+            def post(self,route,body):
+                calls.append((route,body))
+                if route=='jobs':
+                    return {'slot':'restart:7','jobs':[{'key_id':key,'revision':1,'monitoring_generation':7} for key in ('host','office')]}
+                if route=='pending':return {'ids':[]}
+        with patch('sys.argv',['poller','--force','--monitoring-generation','7']), patch('poller.run.Backend',return_value=API()), patch('poller.run.scan',return_value=('success',0)) as scanner:
+            self.assertEqual(main(),0)
+        self.assertEqual(calls[0],('jobs',{'force':True,'initial':False,'events':False,'monitoring_generation':7}))
+        self.assertEqual([call.args[1]['key_id'] for call in scanner.call_args_list],['host','office'])
+
     def test_metadata_only_read_only_and_ist(self):
         query = Query([item()])
         results = list(unread(SimpleNamespace(inbox=query), set(), 'a', 1))

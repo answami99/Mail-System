@@ -10,6 +10,10 @@ on:
         description: 'Explicitly check and deliver now, even outside work hours'
         type: boolean
         default: false
+      monitoring_generation:
+        description: 'Host restart generation (leave empty for an ordinary manual check)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -36,8 +40,11 @@ jobs:
           # Allowlisted connection stage/status only; never log credentials or mail.
           EWS_DIAGNOSTICS: 'true'
           MANUAL_FORCE: ${{ inputs.force }}
+          MONITORING_GENERATION: ${{ inputs.monitoring_generation }}
         run: |
-          if [ "$MANUAL_FORCE" = "true" ]; then
+          if [ "$MANUAL_FORCE" = "true" ] && [ -n "$MONITORING_GENERATION" ]; then
+            python -m poller.run --force --monitoring-generation "$MONITORING_GENERATION"
+          elif [ "$MANUAL_FORCE" = "true" ]; then
             python -m poller.run --force
           else
             python -m poller.run

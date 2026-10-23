@@ -8,10 +8,11 @@ import {slotAt} from '../src/jobs.js';
 import {checkOutcome,overdue} from '../src/ui.js';
 import {queueInitial} from '../src/initial.js';
 import {scheduleChecks} from '../src/scheduler.js';
+import {monitoringState, startMonitoring, stopMonitoring} from '../src/monitoring.js';
 
 // Real SQLite constraints/transactions behind the small D1 async interface.
 class D1 {
-  constructor() { this.db = new DatabaseSync(':memory:'); for (const name of ['0001.sql','0002_initial_checks.sql','0003_push.sql','0004_check_status.sql','0005_user_notifications.sql','0006_scheduler.sql']) this.db.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')); }
+  constructor() { this.db = new DatabaseSync(':memory:'); for (const name of ['0001.sql','0002_initial_checks.sql','0003_push.sql','0004_check_status.sql','0005_user_notifications.sql','0006_scheduler.sql','0007_monitoring.sql']) this.db.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')); this.db.exec('UPDATE monitoring_control SET enabled=1'); }
   prepare(sql) {
     const query = this.db.prepare(sql);
     const make = args => ({
@@ -62,6 +63,107 @@ function setup() {
   return {env,tg,sent,deleted,api,chat,rawChat,enroll,claim};
 }
 const email = {source_id:'ews-id-1',sender:'sender@example.org',subject:'Meeting at noon',received:'12 Oct 2026, 10:00 AM IST'};
+
+test('global stop is host-only, preserves data, blocks every job type and suppresses all dispatches',async t=>{
+  const s=setup(),key=await s.enroll(2,'Alice'),identity=await s.claim(key);
+  await s.api('/internal/ingest',{...identity,email});
+  const delivery=(await s.api('/internal/pending',{})).body.ids[0];
+  s.env.GITHUB_DISPATCH_TOKEN='test-dispatch-token';
+  const fetches=t.mock.method(globalThis,'fetch',async()=>({status:204}));
+  await s.chat(2,'⏹ Stop all monitoring');
+  await s.api('/telegram',{update_id:4000,callback_query:{id:'4000',from:{id:2},message:{chat:{id:2,type:'private'}},data:'menu:monitoring_stop'}});
+  assert.equal((await monitoringState(s.env)).enabled,1);assert.equal(fetches.mock.callCount(),0);
+  await s.chat(1,'⏹ Stop all monitoring');
+  assert.equal((await monitoringState(s.env)).enabled,0);
+  assert.equal(fetches.mock.callCount(),3);
+  assert(fetches.mock.calls.every(c=>c.arguments[0].endsWith('/disable')&&c.arguments[1].method==='PUT'));
+  assert(await first(s.env,'SELECT * FROM credentials WHERE key_id=?',key.id));
+  assert(await first(s.env,'SELECT * FROM deliveries WHERE id=?',delivery));
+  for(const options of [{force:true},{initial:true},{events:true},{}]) {
+    const batch=await s.api('/internal/jobs',options);
+    assert.equal(batch.body.paused,true);assert.equal(batch.body.jobs.length,0);
+  }
+  assert.equal((await s.api('/internal/claim',{key_id:key.id,revision:1,slot:'manual:late'})).status,409);
+  assert.equal((await s.api('/internal/ingest',{...identity,email})).status,409);
+  assert.equal((await s.api('/internal/finish',{...identity,slot:'manual:test',result:'auth'})).status,409);
+  assert.equal((await s.api('/internal/pending',{})).body.ids.length,0);
+  const before=s.sent.length;
+  assert.equal((await s.api('/internal/deliver',{id:delivery})).body.skipped,true);
+  assert.equal(s.sent.length,before);
+  assert.equal(await queueInitial(s.env,key.id,2,1),false);
+  await scheduleChecks({scheduledTime:Date.now()},s.env);
+  assert.equal(fetches.mock.callCount(),3);
+  await s.chat(2,'/start_monitoring');
+  assert.equal((await monitoringState(s.env)).enabled,0);
+  await s.chat(1,'/menu');assert(s.sent.at(-1).markup.keyboard.flat().includes('▶️ Start monitoring'));
+  await s.chat(2,'/menu');assert(!s.sent.at(-1).markup.keyboard.flat().some(x=>/all monitoring|Start monitoring|⚙️ Monitoring/.test(x)));
+});
+
+test('host restart immediately checks all connected inboxes outside hours, is idempotent and bounds recovery attempts',async t=>{
+  const s=setup(),a=await s.enroll(2,'Alice'),b=await s.enroll(3,'Bob');
+  await s.chat(1,'/email');await s.chat(1,'host@rajasthan.gov.in');await s.chat(1,'host-password');
+  await s.chat(2,'⏸ Pause notifications');
+  await run(s.env,"UPDATE credentials SET paused=1,failures=3,last_result='auth' WHERE key_id=?",a.id);
+  await stopMonitoring(s.env);
+  s.env.GITHUB_DISPATCH_TOKEN='test-dispatch-token';
+  t.mock.method(Date,'now',()=>Date.parse('2026-10-23T17:30:00Z')); // 23:00 IST.
+  const fetches=t.mock.method(globalThis,'fetch',async()=>({status:204}));
+  await s.chat(1,'▶️ Start monitoring');
+  const control=await monitoringState(s.env);
+  assert.equal(control.enabled,1);assert.equal(control.restart_status,'accepted');
+  assert.equal(fetches.mock.callCount(),4);
+  const [url,request]=fetches.mock.calls[3].arguments;
+  assert.equal(url,'https://api.github.com/repos/answami99/Mail-System/actions/workflows/poll.yml/dispatches');
+  assert.deepEqual(JSON.parse(request.body),{ref:'main',inputs:{force:true,monitoring_generation:String(control.generation)}});
+  assert(!request.body.includes('rajasthan.gov.in'));assert(!request.body.includes('password'));
+  const batch=(await s.api('/internal/jobs',{force:true,monitoring_generation:control.generation})).body;
+  assert.deepEqual(new Set(batch.jobs.map(x=>x.key_id)),new Set(['host',a.id,b.id]));
+  assert.equal(batch.slot,`restart:${control.generation}`);
+  assert.equal((await first(s.env,'SELECT notifications_paused FROM members WHERE user_id=2')).notifications_paused,1);
+  assert.equal((await first(s.env,'SELECT failures FROM credentials WHERE key_id=?',a.id)).failures,2);
+  const job=batch.jobs.find(x=>x.key_id===a.id);
+  const claim=(await s.api('/internal/claim',{...job,slot:batch.slot})).body;
+  await s.api('/internal/finish',{...claim,slot:batch.slot,result:'auth'});
+  assert.equal((await first(s.env,'SELECT paused FROM credentials WHERE key_id=?',a.id)).paused,1);
+  await s.chat(1,'▶️ Start monitoring');assert.equal(fetches.mock.callCount(),4);
+  await stopMonitoring(s.env);await startMonitoring(s.env);
+  assert.equal((await s.api('/internal/jobs',{force:true,monitoring_generation:control.generation})).body.jobs.length,0);
+  assert.equal((await s.api('/internal/claim',{...job,slot:batch.slot})).status,409);
+});
+
+test('restart errors stay visible and retryable; concurrent duplicate starts dispatch once',async t=>{
+  const s=setup();await s.enroll(2,'Alice');await stopMonitoring(s.env);
+  s.env.GITHUB_DISPATCH_TOKEN='test-dispatch-token';
+  const fetches=t.mock.method(globalThis,'fetch',async()=>({status:403}));
+  assert.equal((await startMonitoring(s.env)).failed,true);
+  assert.equal((await monitoringState(s.env)).enabled,0);
+  let dispatches=0;
+  fetches.mock.mockImplementation(async(url)=>({status:url.endsWith('/dispatches')?(++dispatches===1?503:204):204}));
+  assert.equal((await startMonitoring(s.env)).failed,true);
+  assert.equal((await monitoringState(s.env)).restart_status,'failed');
+  const generation=(await monitoringState(s.env)).generation;
+  const results=await Promise.all([startMonitoring(s.env),startMonitoring(s.env)]);
+  assert(results.some(r=>r.accepted));assert(results.some(r=>r.busy));
+  assert.equal(dispatches,2);assert.equal((await monitoringState(s.env)).generation,generation);
+});
+
+test('stop wins while a start is waiting for GitHub and production migration defaults stopped',async t=>{
+  const fresh=new DatabaseSync(':memory:');fresh.exec('CREATE TABLE credentials(id TEXT)');
+  fresh.exec(readFileSync(new URL('../migrations/0007_monitoring.sql',import.meta.url),'utf8'));
+  assert.equal(fresh.prepare('SELECT enabled FROM monitoring_control').get().enabled,0);
+  const s=setup();await stopMonitoring(s.env);s.env.GITHUB_DISPATCH_TOKEN='test-dispatch-token';
+  let release;const blocked=new Promise(resolve=>{release=resolve;});
+  const fetches=t.mock.method(globalThis,'fetch',async(url)=>{
+    if(url.endsWith('/enable')) await blocked;
+    return {status:204};
+  });
+  const starting=startMonitoring(s.env);
+  while(fetches.mock.callCount()<3) await new Promise(resolve=>setImmediate(resolve));
+  await stopMonitoring(s.env);release();
+  assert.equal((await starting).stopped,true);
+  assert.equal((await monitoringState(s.env)).enabled,0);
+  assert(!fetches.mock.calls.some(c=>c.arguments[0].endsWith('/dispatches')));
+});
 
 test('Cloudflare trigger dispatches only the fixed workflow and concurrent events dispatch once',async t=>{
   const s=setup(),time=Date.parse('2026-10-11T11:20:03Z');

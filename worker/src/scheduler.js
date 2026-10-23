@@ -1,8 +1,10 @@
 import {first, now, run} from './common.js';
 import {slotAt} from './jobs.js';
+import {monitoringOn} from './monitoring.js';
 
 // Only start the fixed workflow. No mailbox or recipient data enters the request.
 export async function scheduleChecks(controller, env) {
+  if(!await monitoringOn(env)) return {skipped:true};
   const time = now();
   if (!Number.isFinite(controller.scheduledTime)) return {skipped:true};
   const slot = slotAt(new Date(controller.scheduledTime));
