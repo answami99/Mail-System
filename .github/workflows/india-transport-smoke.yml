@@ -24,9 +24,16 @@ jobs:
       - name: Verify private transport and Exchange TLS
         run: |
           python - <<'PY'
-          import os, requests, websocket, base64, json
+          import os, requests, websocket, base64, json, re
           from poller.relay import proxy_url, get_oidc_token
           url=os.environ['EWS_RELAY_URL']
+          def report_placement(headers):
+              placement=(headers or {}).get('cf-placement','')
+              print('Worker execution placement:',placement if re.fullmatch(r'(local|remote)-[A-Z]{3}',placement) else 'not reported')
+          try:
+              report_placement(requests.get('https://mail-ews-india-probe.answami99.workers.dev/',timeout=20).headers)
+          except Exception as e:
+              print('Placement check error:',type(e).__name__)
           def expect_reject(header):
               try:
                   socket=websocket.create_connection(url, timeout=25, header=header, suppress_origin=True)
@@ -54,12 +61,14 @@ jobs:
               expect_reject({'Authorization':'Bearer '+h+'.'+p+'.'+changed})
               ws=websocket.create_connection(url, timeout=35,header={'Authorization':'Bearer '+token},suppress_origin=True)
               print("Authenticated WebSocket opened")
+              report_placement(ws.getheaders())
               ws.close(timeout=1)
               r=requests.head('https://mail.rajasthan.gov.in/EWS/Exchange.asmx',proxies={'https':proxy_url()},timeout=45,allow_redirects=False)
               print('Exchange TLS-verified HTTP status:',r.status_code)
               assert r.status_code==401 and 'NTLM' in r.headers.get('WWW-Authenticate','').upper()
           except websocket.WebSocketBadStatusException as e:
               print("Authenticated WebSocket status:",e.status_code)
+              report_placement(e.resp_headers)
               raise SystemExit(1)
           except Exception as e:
               print("Transport error:",type(e).__name__)
