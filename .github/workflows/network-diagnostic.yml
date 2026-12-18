@@ -26,7 +26,6 @@ jobs:
                   {"magic":"SG+datacenter","limit":1},
                   {"magic":"US+datacenter","limit":1}
               ],
-              "limit":5,
               "measurementOptions":{"protocol":"HTTPS","request":{"method":"HEAD","path":"/EWS/Exchange.asmx"}}
           }
           req = urllib.request.Request(base, data=json.dumps(settings).encode(), headers={"Content-Type":"application/json"}, method="POST")
