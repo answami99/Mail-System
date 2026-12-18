@@ -1,0 +1,56 @@
+name: Send service restoration announcement
+on:
+  push:
+    branches: [announce-restored-20261218]
+    paths: ['.github/workflows/announce-restored-20261218.yml']
+permissions:
+  contents: read
+concurrency:
+  group: announcement-restored-20261218
+  cancel-in-progress: false
+jobs:
+  announce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
+      BOT_BACKEND_URL: ${{ secrets.BOT_BACKEND_URL }}
+    steps:
+      - name: Send approved fixed service notice to active bot members
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          base='https://private-email-bot.answami99.workers.dev'
+          if os.environ['BOT_BACKEND_URL'].rstrip('/')!=base:
+              raise SystemExit("Unexpected backend origin")
+          url=base+'/internal/announce-restored-20261218'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def req(auth=None):
+              headers={'Content-Type':'application/json'}
+              if auth: headers['Authorization']='Bearer '+auth
+              return urllib.request.Request(url,data=b'{}',headers=headers,method='POST')
+          try:
+              opener.open(req(),timeout=20).close()
+              raise SystemExit("Unauthenticated action unexpectedly accepted")
+          except urllib.error.HTTPError as e:
+              print("Unauthenticated request rejected:",e.code)
+              if e.code!=403: raise SystemExit(1)
+          try:
+              for _ in range(15):
+                  with opener.open(req(os.environ['BOT_RUNNER_TOKEN']),timeout=90) as response:
+                      result=json.load(response)
+                  if result.get('ok') is not True or not all(type(result.get(k)) is int and result[k]>=0 for k in ('sent','failed','uncertain','remaining')):
+                      raise SystemExit("Unexpected aggregate response")
+                  print("Confirmed sent:",result['sent'],"Failed:",result['failed'],"Uncertain:",result['uncertain'],"Remaining:",result['remaining'])
+                  if result['remaining']==0:
+                      raise SystemExit(1 if result['failed'] or result['uncertain'] else 0)
+              raise SystemExit("Batch limit reached")
+          except urllib.error.HTTPError as e:
+              print("Backend HTTP status:",e.code)
+              raise SystemExit(1)
+          except Exception as e:
+              print("Announcement request error:",type(e).__name__)
+              raise SystemExit(1)
+          PY
