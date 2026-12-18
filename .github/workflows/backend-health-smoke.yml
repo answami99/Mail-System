@@ -1,0 +1,33 @@
+name: Verify existing backend authorization
+on:
+  push:
+    branches: [cloudflare-india-transport]
+    paths: ['.github/workflows/backend-health-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    env:
+      BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
+      BOT_BACKEND_URL: ${{ secrets.BOT_BACKEND_URL }}
+    steps:
+      - name: Check existing authenticated no-op
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request, urllib.error, json
+          base=os.environ['BOT_BACKEND_URL'].rstrip('/')
+          assert base=='https://private-email-bot.answami99.workers.dev'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          req=urllib.request.Request(base+'/internal/jobs',data=b'{"monitoring_generation":-1,"force":false}',headers={'Authorization':'Bearer '+os.environ['BOT_RUNNER_TOKEN'],'Content-Type':'application/json','User-Agent':'RajasthanMailNotifier/1.0 (+https://github.com/answami99/Mail-System)'},method='POST')
+          try:
+              with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as result:
+                  print('Existing backend authorization:',result.status)
+                  d=json.load(result)
+                  assert d.get('slot') is None and d.get('jobs')==[]
+          except urllib.error.HTTPError as e:
+              print('Existing backend authorization:',e.code)
+              raise SystemExit(1)
+          PY
