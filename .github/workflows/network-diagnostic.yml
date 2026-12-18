@@ -1,0 +1,29 @@
+name: Mail server network diagnostic
+on:
+  push:
+    branches: [diagnose-ews-connectivity]
+    paths: ['.github/workflows/network-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  connectivity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Test documented mail endpoints (no credentials)
+        shell: bash
+        run: |
+          python -c 'import socket; a=socket.getaddrinfo("mail.rajasthan.gov.in",443,type=socket.SOCK_STREAM); print("DNS families:",sorted(set("IPv4" if t[0]==socket.AF_INET else "IPv6" if t[0]==socket.AF_INET6 else "other" for t in a)))'
+          for path in /owa/ /EWS/Exchange.asmx; do
+            echo "Testing $path"
+            curl --ipv4 --silent --show-error --output /dev/null --connect-timeout 12 --max-time 20 --write-out 'HTTP=%{http_code} DNS=%{time_namelookup}s TCP=%{time_connect}s TLS=%{time_appconnect}s total=%{time_total}s\n' "https://mail.rajasthan.gov.in$path" || true
+          done
+          if python -c 'import socket,sys; sys.exit(0 if any(t[0]==socket.AF_INET6 for t in socket.getaddrinfo("mail.rajasthan.gov.in",443,type=socket.SOCK_STREAM)) else 1)'; then
+            echo "Testing EWS IPv6 where available"
+            curl --ipv6 --silent --show-error --output /dev/null --connect-timeout 12 --max-time 20 --write-out 'HTTP=%{http_code} TCP=%{time_connect}s TLS=%{time_appconnect}s total=%{time_total}s\n' "https://mail.rajasthan.gov.in/EWS/Exchange.asmx" || true
+          fi
