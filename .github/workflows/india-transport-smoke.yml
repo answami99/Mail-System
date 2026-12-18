@@ -1,0 +1,46 @@
+name: India transport smoke
+on:
+  push:
+    branches: [cloudflare-india-transport]
+    paths: ['.github/workflows/india-transport-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: email-poll
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
+      BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
+      BOT_BACKEND_URL: ${{ secrets.BOT_BACKEND_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r poller/requirements.txt
+      - name: Verify private transport and Exchange TLS
+        run: |
+          python - <<'PY'
+          import os, requests, websocket
+          from poller.relay import proxy_url
+          try:
+              websocket.create_connection(os.environ['EWS_RELAY_URL'], timeout=20)
+              raise SystemExit("Unauthorized connection was not rejected")
+          except websocket.WebSocketBadStatusException as e:
+              print("Unauthorized status:", e.status_code)
+              if e.status_code != 403: raise SystemExit(1)
+          try:
+              r = requests.head('https://mail.rajasthan.gov.in/EWS/Exchange.asmx', proxies={'https': proxy_url()}, timeout=45, allow_redirects=False)
+              print("Exchange TLS-verified status:", r.status_code)
+              assert r.status_code == 401 and 'NTLM' in r.headers.get('WWW-Authenticate','').upper()
+          except Exception as e:
+              print("Transport test error:", type(e).__name__)
+              raise SystemExit(1)
+          PY
+      - name: Check mailboxes using existing bot configuration
+        run: python -m poller.run --force
