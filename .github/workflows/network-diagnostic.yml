@@ -7,23 +7,46 @@ on:
 permissions:
   contents: read
 jobs:
-  connectivity:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15]
-    runs-on: ${{ matrix.os }}
+  regional:
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Test documented mail endpoints (no credentials)
+      - name: Compare public EWS HTTPS reachability across regions
         shell: bash
         run: |
-          python3 -c 'import socket; a=socket.getaddrinfo("mail.rajasthan.gov.in",443,type=socket.SOCK_STREAM); print("DNS families:",sorted(set("IPv4" if t[0]==socket.AF_INET else "IPv6" if t[0]==socket.AF_INET6 else "other" for t in a)))'
-          for path in /owa/ /EWS/Exchange.asmx; do
-            echo "Testing $path"
-            curl --ipv4 --silent --show-error --output /dev/null --connect-timeout 12 --max-time 20 --write-out 'HTTP=%{http_code} DNS=%{time_namelookup}s TCP=%{time_connect}s TLS=%{time_appconnect}s total=%{time_total}s\n' "https://mail.rajasthan.gov.in$path" || true
-          done
-          if python3 -c 'import socket,sys; sys.exit(0 if any(t[0]==socket.AF_INET6 for t in socket.getaddrinfo("mail.rajasthan.gov.in",443,type=socket.SOCK_STREAM)) else 1)'; then
-            echo "Testing EWS IPv6 where available"
-            curl --ipv6 --silent --show-error --output /dev/null --connect-timeout 12 --max-time 20 --write-out 'HTTP=%{http_code} TCP=%{time_connect}s TLS=%{time_appconnect}s total=%{time_total}s\n' "https://mail.rajasthan.gov.in/EWS/Exchange.asmx" || true
-          fi
+          python3 - <<'PY'
+          import json, time, urllib.request, urllib.error
+          base = "https://api.globalping.io/v1/measurements"
+          settings = {
+              "type": "http",
+              "target": "mail.rajasthan.gov.in",
+              "locations": [
+                  {"magic":"IN+datacenter","limit":2},
+                  {"magic":"IN+eyeball","limit":1},
+                  {"magic":"SG+datacenter","limit":1},
+                  {"magic":"US+datacenter","limit":1}
+              ],
+              "limit":5,
+              "measurementOptions":{"protocol":"HTTPS","request":{"method":"HEAD","path":"/EWS/Exchange.asmx"}}
+          }
+          req = urllib.request.Request(base, data=json.dumps(settings).encode(), headers={"Content-Type":"application/json"}, method="POST")
+          try:
+              with urllib.request.urlopen(req, timeout=20) as res:
+                  mid=json.load(res)["id"]
+          except urllib.error.HTTPError as e:
+              print("Measurement API HTTP failure:",e.code)
+              print(e.read(2000).decode(errors="replace"))
+              raise SystemExit(1)
+          print("Public measurement ID:",mid)
+          for _ in range(24):
+              with urllib.request.urlopen(base+"/"+mid,timeout=10) as res:
+                  data=json.load(res)
+              if data.get("status")=="finished":
+                  break
+              time.sleep(2)
+          for entry in data.get("results",[]):
+              p,r=entry.get("probe",{}),entry.get("result",{})
+              output=str(r.get("rawOutput","")).lower()
+              errors=[x for x in ["timeout","timed out","connection refused","unreachable","certificate","econnreset","etimedout"] if x in output]
+              print(json.dumps({"country":p.get("country"),"city":p.get("city"),"network":p.get("network"),"tags":p.get("tags"),"status":r.get("status"),"statusCode":r.get("statusCode"),"timings":r.get("timings"),"errorCategory":errors}))
+          PY
