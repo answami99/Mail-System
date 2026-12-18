@@ -23,7 +23,9 @@ jobs:
       - name: Verify private transport and Exchange TLS
         run: |
           python - <<'PY'
-          import os, requests, websocket
+          import os, re, requests, websocket
+          print('Token format matches Worker:', bool(re.fullmatch(r'[A-Za-z0-9_-]{32,256}', os.environ['BOT_RUNNER_TOKEN'])))
+          print('Backend origin matches Worker:', os.environ['BOT_BACKEND_URL'].rstrip('/') == 'https://private-email-bot.answami99.workers.dev')
           from poller.relay import proxy_url
           try:
               websocket.create_connection(os.environ['EWS_RELAY_URL'], timeout=20)
@@ -36,7 +38,8 @@ jobs:
                   headers={'Authorization':'Bearer '+os.environ['BOT_RUNNER_TOKEN']}, json={'monitoring_generation':-1,'force':False}, timeout=15, allow_redirects=False)
               print("Existing backend authorization status:", backend.status_code)
               if backend.status_code == 200:
-                  print("Monitoring paused:", backend.json().get('paused') is True)
+                  print('Monitoring paused:', backend.json().get('paused') is True)
+                  print('No-op response matches:', backend.json().get('slot') is None and backend.json().get('jobs') == [])
           except Exception as e:
               print("Existing backend error:", type(e).__name__)
           try:
