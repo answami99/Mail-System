@@ -1,0 +1,6 @@
+name = "mail-ews-india-probe"
+main = "worker.js"
+compatibility_date = "2026-12-18"
+workers_dev = true
+[placement]
+region = "aws:ap-south-1"

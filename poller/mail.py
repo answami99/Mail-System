@@ -39,14 +39,21 @@ def connect(email, password):
         raise ValueError('Unsupported mailbox domain')
     BaseProtocol.TIMEOUT = 30
     BaseProtocol.USERAGENT = CLIENT_AGENT
-    if os.environ.get('EWS_DIAGNOSTICS') == 'true':
-        class DiagnosticAdapter(HTTPAdapter):
+    relay = os.environ.get('EWS_RELAY_URL')
+    diagnostics = os.environ.get('EWS_DIAGNOSTICS') == 'true'
+    if relay or diagnostics:
+        class ExchangeAdapter(HTTPAdapter):
             def send(self, request, **kwargs):
+                if relay:
+                    if request.url != EWS_ENDPOINT:
+                        raise ValueError('Unexpected Exchange endpoint')
+                    from .relay import proxy_url
+                    kwargs['proxies'] = {'https': proxy_url()}
                 response = super().send(request, **kwargs)
-                if request.url == EWS_ENDPOINT:
+                if diagnostics and request.url == EWS_ENDPOINT:
                     print('Exchange transport: ' + transport_event(request, response))
                 return response
-        BaseProtocol.HTTP_ADAPTER_CLS = DiagnosticAdapter
+        BaseProtocol.HTTP_ADAPTER_CLS = ExchangeAdapter
     auth = {'NTLM': NTLM, 'BASIC': BASIC}[os.environ.get('EWS_AUTH_TYPE', 'NTLM')]
     config = Configuration(service_endpoint=EWS_ENDPOINT, credentials=Credentials(email, password),
                            auth_type=auth, retry_policy=FailFast())
@@ -87,6 +94,6 @@ def classify(error):
     name = type(error).__name__
     if name in {'UnauthorizedError', 'ErrorInvalidCredentials', 'ErrorAccessDenied', 'ErrorImpersonateUserDenied'}:
         return 'auth'
-    if any(word in name.lower() for word in ('timeout', 'connection', 'transport', 'serverbusy', 'ratelimit')):
+    if any(word in name.lower() for word in ('timeout', 'connection', 'transport', 'serverbusy', 'ratelimit', 'proxy')):
         return 'network'
     return 'protocol'
