@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: email-poll
   cancel-in-progress: false
@@ -34,6 +35,7 @@ jobs:
       - run: pip install -r poller/requirements.txt
       - name: Poll and deliver
         env:
+          EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
           BOT_BACKEND_URL: ${{ secrets.BOT_BACKEND_URL }}
           BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
           EWS_AUTH_TYPE: ${{ vars.EWS_AUTH_TYPE || 'NTLM' }}
