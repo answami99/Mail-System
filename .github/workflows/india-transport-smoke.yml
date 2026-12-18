@@ -6,32 +6,76 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  id-token: write
 jobs:
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
     steps:
-      - name: Check GitHub's scoped short-lived identity
-        env:
-          EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install -r poller/requirements.txt
+      - name: Verify private transport and Exchange TLS
         run: |
           python - <<'PY'
-          import base64, json, os, urllib.request, urllib.parse
-          audience='https://mail-ews-india-probe.answami99.workers.dev/ews-transport'
+          import os, requests, websocket
+          from poller.relay import proxy_url, get_oidc_token
+          url=os.environ['EWS_RELAY_URL']
+          def expect_reject(header):
+              try:
+                  socket=websocket.create_connection(url, timeout=25, header=header, suppress_origin=True)
+                  socket.close()
+                  raise SystemExit("Unexpected authorization success")
+              except websocket.WebSocketBadStatusException as e:
+                  print("Rejection status:",e.status_code)
+                  if e.status_code!=403: raise SystemExit(1)
+          expect_reject({})
           try:
-              url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(audience,safe='')
-              req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
-              with urllib.request.urlopen(req,timeout=15) as response:
-                  value=json.load(response)['value']
-              payload=value.split('.')[1]
-              claims=json.loads(base64.urlsafe_b64decode(payload+'='*((-len(payload))%4)))
-              assert claims['aud']==audience and str(claims['repository_id'])=='1412764182'
-              assert str(claims['repository_owner_id'])=='42414372'
-              assert claims['workflow_ref']=='answami99/Mail-System/.github/workflows/india-transport-smoke.yml@refs/heads/cloudflare-india-transport'
-              assert claims['iss']=='https://token.actions.githubusercontent.com'
-              print('Scoped GitHub identity issued successfully.')
+              token=get_oidc_token()
+              print("Scoped identity acquired")
+              h,p,s=token.split('.')
+              changed=('B' if s[0]=='A' else 'A')+s[1:]
+              expect_reject({'Authorization':'Bearer '+h+'.'+p+'.'+changed})
+              ws=websocket.create_connection(url, timeout=35,header={'Authorization':'Bearer '+token},suppress_origin=True)
+              print("Authenticated WebSocket opened")
+              ws.close(timeout=1)
+              r=requests.head('https://mail.rajasthan.gov.in/EWS/Exchange.asmx',proxies={'https':proxy_url()},timeout=45,allow_redirects=False)
+              print('Exchange TLS-verified HTTP status:',r.status_code)
+              assert r.status_code==401 and 'NTLM' in r.headers.get('WWW-Authenticate','').upper()
+          except websocket.WebSocketBadStatusException as e:
+              print("Authenticated WebSocket status:",e.status_code)
+              raise SystemExit(1)
           except Exception as e:
-              print('Identity test error:',type(e).__name__)
+              print("Transport error:",type(e).__name__)
               raise SystemExit(1)
           PY
+  mailboxes:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: email-poll
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: pip install -r poller/requirements.txt
+      - name: Poll and deliver using existing bot configuration
+        env:
+          BOT_BACKEND_URL: ${{ secrets.BOT_BACKEND_URL }}
+          BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
+          EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
+          EWS_AUTH_TYPE: ${{ vars.EWS_AUTH_TYPE || 'NTLM' }}
+          EWS_DIAGNOSTICS: 'true'
+        run: python -m poller.run --force

@@ -2,15 +2,35 @@
 The local socket carries Exchange TLS unchanged across a WSS transport."""
 import atexit
 import os
+import re
 import socket
 import socketserver
 import threading
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 
 DEST = "mail.rajasthan.gov.in:443"
 RELAY_URL = "wss://mail-ews-india-probe.answami99.workers.dev/ews-transport"
 _LOCK = threading.Lock()
 _SERVER = None
+AUDIENCE = 'https://mail-ews-india-probe.answami99.workers.dev/ews-transport'
+
+
+def get_oidc_token():
+    """Acquire a short-lived token only from the GitHub Actions identity service."""
+    import requests
+    url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+    parsed = urlparse(url)
+    if (parsed.scheme != 'https' or not parsed.hostname or not parsed.hostname.endswith('.actions.githubusercontent.com')
+            or parsed.username or parsed.password or parsed.fragment or parsed.port not in (None,443)):
+        raise ValueError('Invalid identity service URL')
+    response = requests.get(url + ('&' if parsed.query else '?') + 'audience=' + quote(AUDIENCE, safe=''),
+        headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}, timeout=15, allow_redirects=False)
+    if response.status_code != 200:
+        raise RuntimeError('Identity service unavailable')
+    token = response.json()['value']
+    if not isinstance(token,str) or len(token)>8185 or not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+',token):
+        raise RuntimeError('Invalid identity response')
+    return token
 
 
 class _Server(socketserver.ThreadingTCPServer):
@@ -43,7 +63,7 @@ class _ConnectHandler(socketserver.BaseRequestHandler):
             try:
                 ws = websocket.create_connection(
                     RELAY_URL, timeout=30,
-                    header={"Authorization": "Bearer " + self.server.runner_token},
+                    header={"Authorization": "Bearer " + get_oidc_token()},
                     suppress_origin=True, enable_multithread=True,
                 )
             except Exception:
@@ -101,13 +121,11 @@ def proxy_url():
     global _SERVER
     if os.environ.get("EWS_RELAY_URL") != RELAY_URL:
         raise ValueError("Invalid Exchange relay URL")
-    token = os.environ.get("BOT_RUNNER_TOKEN", "")
-    if len(token) < 32:
-        raise ValueError("Relay authentication not configured")
+    if not os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+        raise ValueError("GitHub OIDC authentication not configured")
     with _LOCK:
         if _SERVER is None:
             _SERVER = _Server(("127.0.0.1", 0), _ConnectHandler)
-            _SERVER.runner_token = token
             threading.Thread(target=_SERVER.serve_forever, daemon=True).start()
             server = _SERVER
             def stop():
