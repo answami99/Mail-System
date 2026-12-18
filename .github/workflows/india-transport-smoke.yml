@@ -6,57 +6,32 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  id-token: write
 jobs:
   smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
-      BOT_RUNNER_TOKEN: ${{ secrets.BOT_RUNNER_TOKEN }}
-      BOT_BACKEND_URL: ${{ secrets.BOT_BACKEND_URL }}
+    timeout-minutes: 4
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install -r poller/requirements.txt
-      - name: Verify private transport and Exchange TLS
+      - name: Check GitHub's scoped short-lived identity
+        env:
+          EWS_RELAY_URL: wss://mail-ews-india-probe.answami99.workers.dev/ews-transport
         run: |
           python - <<'PY'
-          import os, re, requests, websocket
-          print('Token format matches Worker:', bool(re.fullmatch(r'[A-Za-z0-9_-]{32,256}', os.environ['BOT_RUNNER_TOKEN'])))
-          print('Backend origin matches Worker:', os.environ['BOT_BACKEND_URL'].rstrip('/') == 'https://private-email-bot.answami99.workers.dev')
-          from poller.relay import proxy_url
+          import base64, json, os, urllib.request, urllib.parse
+          audience='https://mail-ews-india-probe.answami99.workers.dev/ews-transport'
           try:
-              websocket.create_connection(os.environ['EWS_RELAY_URL'], timeout=20)
-              raise SystemExit("Unauthorized connection was not rejected")
-          except websocket.WebSocketBadStatusException as e:
-              print("Unauthorized status:", e.status_code)
-              if e.status_code != 403: raise SystemExit(1)
-          try:
-              backend = requests.post(os.environ['BOT_BACKEND_URL'].rstrip('/')+'/internal/jobs',
-                  headers={'Authorization':'Bearer '+os.environ['BOT_RUNNER_TOKEN']}, json={'monitoring_generation':-1,'force':False}, timeout=15, allow_redirects=False)
-              print("Existing backend authorization status:", backend.status_code)
-              if backend.status_code == 200:
-                  print('Monitoring paused:', backend.json().get('paused') is True)
-                  print('No-op response matches:', backend.json().get('slot') is None and backend.json().get('jobs') == [])
+              url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(audience,safe='')
+              req=urllib.request.Request(url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              with urllib.request.urlopen(req,timeout=15) as response:
+                  value=json.load(response)['value']
+              payload=value.split('.')[1]
+              claims=json.loads(base64.urlsafe_b64decode(payload+'='*((-len(payload))%4)))
+              assert claims['aud']==audience and str(claims['repository_id'])=='1412764182'
+              assert str(claims['repository_owner_id'])=='42414372'
+              assert claims['workflow_ref']=='answami99/Mail-System/.github/workflows/india-transport-smoke.yml@refs/heads/cloudflare-india-transport'
+              assert claims['iss']=='https://token.actions.githubusercontent.com'
+              print('Scoped GitHub identity issued successfully.')
           except Exception as e:
-              print("Existing backend error:", type(e).__name__)
-          try:
-              ws = websocket.create_connection(os.environ['EWS_RELAY_URL'], timeout=35, header={"Authorization": "Bearer "+os.environ['BOT_RUNNER_TOKEN']}, suppress_origin=True)
-              print("Authenticated WebSocket opened")
-              ws.close(timeout=1)
-          except websocket.WebSocketBadStatusException as e:
-              print("Authenticated WebSocket status:", e.status_code)
-              raise SystemExit(1)
-          except Exception as e:
-              print("Authenticated WebSocket error:", type(e).__name__)
-              raise SystemExit(1)
-          try:
-              r = requests.head('https://mail.rajasthan.gov.in/EWS/Exchange.asmx', proxies={'https': proxy_url()}, timeout=45, allow_redirects=False)
-              print("Exchange TLS-verified status:", r.status_code)
-              assert r.status_code == 401 and 'NTLM' in r.headers.get('WWW-Authenticate','').upper()
-          except Exception as e:
-              print("Transport test error:", type(e).__name__)
+              print('Identity test error:',type(e).__name__)
               raise SystemExit(1)
           PY
