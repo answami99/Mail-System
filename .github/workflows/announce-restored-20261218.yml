@@ -28,7 +28,7 @@ jobs:
               def redirect_request(self,*args,**kwargs): return None
           opener=urllib.request.build_opener(NoRedirect)
           def req(auth=None):
-              headers={'Content-Type':'application/json'}
+              headers={'Content-Type':'application/json','User-Agent':'RajasthanMailNotifier/1.0 (+https://github.com/answami99/Mail-System)'}
               if auth: headers['Authorization']='Bearer '+auth
               return urllib.request.Request(url,data=b'{}',headers=headers,method='POST')
           try:
@@ -39,7 +39,7 @@ jobs:
               if e.code!=403: raise SystemExit(1)
           print("Runner credential available:",len(os.environ.get('BOT_RUNNER_TOKEN',''))>=32)
           try:
-              probe=urllib.request.Request(base+'/internal/jobs',data=b'{"monitoring_generation":-1,"force":false}',method='POST',headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['BOT_RUNNER_TOKEN']})
+              probe=urllib.request.Request(base+'/internal/jobs',data=b'{"monitoring_generation":-1,"force":false}',method='POST',headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['BOT_RUNNER_TOKEN'],'User-Agent':'RajasthanMailNotifier/1.0 (+https://github.com/answami99/Mail-System)'})
               with opener.open(probe,timeout=20) as response:
                   valid=json.load(response)
                   print("Existing backend authorization:",response.status)
