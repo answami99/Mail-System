@@ -24,7 +24,7 @@ jobs:
       - name: Verify private transport and Exchange TLS
         run: |
           python - <<'PY'
-          import os, requests, websocket
+          import os, requests, websocket, base64, json
           from poller.relay import proxy_url, get_oidc_token
           url=os.environ['EWS_RELAY_URL']
           def expect_reject(header):
@@ -40,6 +40,16 @@ jobs:
               token=get_oidc_token()
               print("Scoped identity acquired")
               h,p,s=token.split('.')
+              head=json.loads(base64.urlsafe_b64decode(h+'='*((-len(h))%4)))
+              public_kid=head['kid']
+              if isinstance(public_kid,str) and len(public_kid)<=160 and public_kid.replace('-','').isalnum():
+                  print('Public signing key ID:',public_kid)
+              try:
+                  jwks=requests.get('https://token.actions.githubusercontent.com/.well-known/jwks',timeout=10,allow_redirects=False)
+                  print('Public JWKS HTTPS status:',jwks.status_code)
+                  print('Signing key advertised:',any(k['kid']==public_kid for k in jwks.json()['keys']))
+              except Exception as e:
+                  print('Public JWKS error:',type(e).__name__)
               changed=('B' if s[0]=='A' else 'A')+s[1:]
               expect_reject({'Authorization':'Bearer '+h+'.'+p+'.'+changed})
               ws=websocket.create_connection(url, timeout=35,header={'Authorization':'Bearer '+token},suppress_origin=True)
