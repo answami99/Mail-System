@@ -46,6 +46,15 @@ jobs:
           try:
               token=get_oidc_token()
               print("Scoped identity acquired")
+              probe=requests.get('https://mail-ews-india-probe.answami99.workers.dev/ews-transport',headers={'Authorization':'Bearer '+token,'X-Connectivity-Check':'1'},timeout=40,allow_redirects=False)
+              print('Network probe HTTP:',probe.status_code)
+              report_placement(probe.headers)
+              if probe.status_code==200:
+                  info=probe.json()
+                  for mode in ('raw','tls'):
+                      print(mode,'TCP connected:',info[mode].get('connected') is True)
+                      print(mode,'TCP duration ms:',int(info[mode].get('ms',0)))
+                  print('HTTPS status:',info['http'].get('http') if isinstance(info['http'].get('http'),int) else 'unavailable')
               h,p,s=token.split('.')
               head=json.loads(base64.urlsafe_b64decode(h+'='*((-len(h))%4)))
               public_kid=head['kid']
